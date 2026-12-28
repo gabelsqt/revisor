@@ -423,20 +423,207 @@
     })[character]);
   }
 
+  // Compare words and punctuation separately. Keep memory bounded for long pastes.
+  function compareSegment(segment) {
+    const original = segment.original || "";
+    const revised = segment.revised.trim() || original;
+    if (original === revised) {
+      const plain = original ? [{value:original,kind:""}] : [];
+      return [plain,plain];
+    }
+    const tokens = s => s.match(/[\p{L}\p{N}\p{M}]+|\s+|[^\s]/gu) || [];
+    const a = tokens(original), b = tokens(revised);
+    const left = [], right = [];
+    const add = (out, value, kind = "") => {
+      if (kind && /^\p{P}$/u.test(value)) kind += "P";
+      out.push({value, kind});
+    };
+    let i = 0, j = 0, m = a.length, n = b.length;
+    function same() { add(left, a[i++]); add(right, b[j++]); }
+    while (i < m && j < n && a[i] === b[j]) same();
+    while (m > i && n > j && a[m-1] === b[n-1]) { m--; n--; }
+    const width = n-j+1, start = i, offset = j;
+    const pos = (x,y) => (x-start)*width+y-offset;
+    const dp = (m-i+1)*width <= 2000000 ? new Uint32Array((m-i+1)*width) : null;
+    if (dp) {
+      for (let x=m-1; x>=i; x--) for (let y=n-1; y>=j; y--) {
+        dp[pos(x,y)] = a[x] === b[y] ? 1+dp[pos(x+1,y+1)] :
+          Math.max(dp[pos(x+1,y)], dp[pos(x,y+1)]);
+      }
+    }
+    while (i<m && j<n) {
+      if (a[i] === b[j]) { same(); continue; }
+      let remove;
+      if (dp) remove = dp[pos(i+1,j)] >= dp[pos(i,j+1)];
+      else {
+        const x = a.slice(i+1,Math.min(m,i+65)).indexOf(b[j]);
+        const y = b.slice(j+1,Math.min(n,j+65)).indexOf(a[i]);
+        remove = y < 0 || (x >= 0 && x <= y);
+        if (x < 0 && y < 0) add(right,b[j++],"ins");
+      }
+      if (remove) add(left,a[i++],"del");
+      else add(right,b[j++],"ins");
+    }
+    while (i<m) add(left,a[i++],"del");
+    while (j<n) add(right,b[j++],"ins");
+    while (i<a.length) same();
+    return [left,right];
+  }
+
+  function ink(kind) {
+    if (kind.endsWith("P")) return ["174995","DBEBFF"];
+    return kind === "del" ? ["982738","FFE0E3"] : ["116347","CCF4DF"];
+  }
+
+  function markedHtml(parts) {
+    return parts.map(({value,kind}) => {
+      if (!kind) return escapeHtml(value);
+      const [fg,bg] = ink(kind), tag = kind.startsWith("del") ? "del" : "ins";
+      return '<'+tag+' style="color:#'+fg+';background:#'+bg+';font-weight:bold">'+escapeHtml(value)+'</'+tag+'>';
+    }).join("") || "—";
+  }
+
+  function markedWord(parts) {
+    return '<w:p><w:pPr><w:spacing w:after="0"/></w:pPr>'+parts.map(({value,kind}) => {
+      const [fg,bg] = ink(kind);
+      const style = kind ? '<w:rPr><w:b/>'+(kind.startsWith("del") ? '<w:strike/>' : '')+
+        '<w:color w:val="'+fg+'"/>'+(kind.startsWith("ins") ? '<w:u w:val="single"/>' : '')+
+        '<w:shd w:val="clear" w:fill="'+bg+'"/></w:rPr>' : "";
+      return '<w:r>'+style+'<w:t xml:space="preserve">'+xmlEscape(value).replace(/\r?\n/g,'</w:t><w:br/><w:t xml:space="preserve">')+'</w:t></w:r>';
+    }).join("")+'</w:p>';
+  }
+
+  function imageReport() {
+    $("#downloadMenu").open = false;
+    const dialog = document.createElement("dialog");
+    dialog.style.cssText = "background:#f1f4ef;border:none;border-radius:16px;padding:14px;max-width:96vw;max-height:96dvh;margin:auto;color:#193d32;text-align:center";
+    dialog.innerHTML = '<style>dialog::backdrop{background:#112920ad}dialog button{font:600 14px Arial;padding:10px;border:0;border-radius:8px;background:#234b3d;color:white;cursor:pointer}dialog button:disabled{opacity:.4}dialog button[hidden]{display:none}</style>'+
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px"><strong>Imagem para WhatsApp</strong><button>Fechar</button></div>'+
+      '<p style="font:14px Arial;margin:8px">Só trechos alterados, sem comentários.</p>'+
+      '<canvas width="1080" height="1440" style="display:block;margin:auto;width:min(82vw,48vh,420px);height:auto"></canvas>'+
+      '<div style="display:flex;gap:8px;justify-content:center;align-items:center;margin:10px 0"><button aria-label="Anterior">←</button><span></span><button aria-label="Próxima">→</button></div>'+
+      '<button>Baixar PNG</button> <button hidden>Compartilhar</button><div role="status"></div>';
+    const [close,prev,next,save,share] = dialog.querySelectorAll("button");
+    const canvas = dialog.querySelector("canvas"), c = canvas.getContext("2d");
+    const pages = [];
+    const font = kind => (kind ? "bold " : "")+"44px Arial, sans-serif";
+    const splitter = typeof Intl.Segmenter === "function" && new Intl.Segmenter("pt",{granularity:"grapheme"});
+    function wrap(parts) {
+      const rows = [[]];
+      let x = 0;
+      function newline() { rows.push([]); x = 0; }
+      function put(value,kind) {
+        const w = c.measureText(value).width;
+        if (x+w > 936 && x) newline();
+        rows[rows.length-1].push({value,kind,x,w});
+        x += w;
+      }
+      for (const {value,kind} of parts) {
+        c.font = font(kind);
+        for (const piece of value.split(/(\r?\n)/)) {
+          if (!piece) continue;
+          if (piece.endsWith("\n")) newline();
+          else if (c.measureText(piece).width <= 936) put(piece,kind);
+          else if (splitter) for (const g of splitter.segment(piece)) put(g.segment,kind);
+          else for (const ch of piece) put(ch,kind);
+        }
+      }
+      return rows;
+    }
+    segments.forEach((s,index) => {
+      if (!s.revised.trim() || s.revised.trim() === s.original) return;
+      const [before,after] = compareSegment(s).map(wrap);
+      for (let k=0; k<Math.max(before.length,after.length); k+=8) {
+        pages.push({index, before:before.slice(k,k+8), after:after.slice(k,k+8), part:k/8+1});
+      }
+    });
+    if (!pages.length) return announce("Ainda não há alterações para mostrar.");
+    let current = 0, file;
+    function render() {
+      const p = pages[current], id = current;
+      const count = (current+1)+" de "+pages.length;
+      dialog.querySelector("span").textContent = count;
+      prev.disabled = !current;
+      next.disabled = current === pages.length-1;
+      save.disabled = share.disabled = true;
+      const status = dialog.querySelector('[role="status"]');
+      status.textContent = "";
+      c.fillStyle = "#fff"; c.fillRect(0,0,1080,1440);
+      function label(value,y,color,size,x=72) {
+        c.fillStyle = color; c.font = "bold "+size+"px Arial"; c.fillText(value,x,y);
+      }
+      c.fillStyle = "#193e33"; c.fillRect(0,0,1080,134);
+      label("Revisor",86,"white",54);
+      label("TRECHO "+(p.index+1)+(p.part>1 ? "  ·  PARTE "+p.part : ""),80,"#cef1df",30,588);
+      function block(rows,y,title,color) {
+        label(title,y,color,30);
+        if (!rows.length) label("Fim do trecho",y+72,"#65726b",32);
+        rows.forEach((row,i) => {
+          const base = y+74+i*59;
+          for (const {value,kind,x,w} of row) {
+            const [fg,bg] = ink(kind);
+            if (kind) { c.fillStyle = "#"+bg; c.fillRect(72+x,base-43,w,55); }
+            c.font = font(kind); c.fillStyle = kind ? "#"+fg : "#202e29";
+            c.fillText(value,72+x,base);
+            if (kind) c.fillRect(72+x,base+(kind.startsWith("del") ? -14 : 6),w,3);
+          }
+        });
+      }
+      block(p.before,211,"ORIGINAL","#982738");
+      block(p.after,789,"REVISADO","#116347");
+      c.fillStyle = "#dae4de"; for (const y of [728,1320]) c.fillRect(72,y,936,2);
+      label("Remoção",1390,"#982738",30);
+      label("Inclusão",1390,"#116347",30,265);
+      label("Pontuação",1390,"#174995",30,450);
+      label(count,1390,"#43584f",28,800);
+      canvas.toBlob(blob => {
+        if (id !== current || !dialog.open) return;
+        if (!blob) { status.textContent = "Não foi possível gerar a imagem."; return; }
+        file = new File([blob],"revisao-"+(id+1)+"-de-"+pages.length+".png",{type:"image/png"});
+        save.disabled = false;
+        share.hidden = !(navigator.share && navigator.canShare?.({files:[file]}));
+        share.disabled = false;
+      },"image/png");
+    }
+    save.onclick = () => {
+      const link = document.createElement("a");
+      link.download = file.name; link.href = URL.createObjectURL(file);
+      link.click(); setTimeout(() => URL.revokeObjectURL(link.href),30000);
+    };
+    share.onclick = async () => {
+      try { await navigator.share({files:[file]}); }
+      catch (e) { if (e.name !== "AbortError") status.textContent = "Baixe o PNG e anexe no WhatsApp."; }
+    };
+    prev.onclick = () => { current--; render(); };
+    next.onclick = () => { current++; render(); };
+    close.onclick = () => dialog.close();
+    dialog.onclose = () => dialog.remove();
+    document.body.append(dialog);
+    dialog.showModal(); render();
+  }
+
+  const imageButton = document.createElement("button");
+  imageButton.type = "button";
+  imageButton.textContent = "WhatsApp (.png)";
+  imageButton.onclick = imageReport;
+  $("#exportWordButton").after(imageButton);
+
   function reportHtml() {
-    const rows = segments.map((segment, index) => `
+    const rows = segments.map((segment, index) => {
+      const [left,right] = compareSegment(segment);
+      return `
       <tr>
         <td class="number">${String(index + 1).padStart(2, "0")}</td>
-        <td>${escapeHtml(segment.original || "—")}</td>
+        <td>${markedHtml(left)}</td>
         <td>${escapeHtml(segment.comments || "—")}</td>
-        <td>${escapeHtml(segment.revised.trim() || segment.original || "—")}</td>
-      </tr>`).join("");
+        <td>${markedHtml(right)}</td>
+      </tr>`; }).join("");
     const today = new Date().toLocaleDateString("pt-BR");
     return `<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Relatório de revisão — Revisor</title>
 <style>
-@page{size:landscape;margin:16mm}*{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;color:#20231f;margin:32px auto;max-width:1200px;padding:0 18px}header{border-bottom:3px solid #344f43;padding-bottom:18px;margin-bottom:24px}header p{font-size:10px;letter-spacing:2px;text-transform:uppercase;color:#68736a;margin:0 0 9px}h1{font-size:28px;margin:0 0 7px}header small{color:#73776e}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px}th{background:#344f43;color:#fff;text-align:left;padding:10px;border:1px solid #344f43}td{vertical-align:top;padding:11px;border:1px solid #d8d9d1;white-space:pre-wrap;line-height:1.55;overflow-wrap:anywhere}tbody tr:nth-child(even){background:#f6f6f1}.number{width:38px;color:#81877e;font-family:monospace}th:first-child{width:44px}footer{margin-top:22px;color:#83877f;font-size:10px}@media screen{body{background:#f5f4ef}table{background:#fff}}
-</style></head><body><header><p>Revisor · relatório de revisão</p><h1>Correções da copy</h1><small>${today} · ${segments.length} ${segments.length === 1 ? "segmento" : "segmentos"}</small></header>
+del,ins,b{print-color-adjust:exact;-webkit-print-color-adjust:exact}@page{size:landscape;margin:16mm}*{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;color:#20231f;margin:32px auto;max-width:1200px;padding:0 18px}header{border-bottom:3px solid #344f43;padding-bottom:18px;margin-bottom:24px}header p{font-size:10px;letter-spacing:2px;text-transform:uppercase;color:#68736a;margin:0 0 9px}h1{font-size:28px;margin:0 0 7px}header small{color:#73776e}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px}th{background:#344f43;color:#fff;text-align:left;padding:10px;border:1px solid #344f43}td{vertical-align:top;padding:11px;border:1px solid #d8d9d1;white-space:pre-wrap;line-height:1.55;overflow-wrap:anywhere}tbody tr:nth-child(even){background:#f6f6f1}.number{width:38px;color:#81877e;font-family:monospace}th:first-child{width:44px}footer{margin-top:22px;color:#83877f;font-size:10px}@media screen{body{background:#f5f4ef}table{background:#fff}}
+</style></head><body><header><p>Revisor · relatório de revisão</p><h1>Correções da copy</h1><small>${today} · ${segments.length} ${segments.length === 1 ? "segmento" : "segmentos"}</small><div style="font-size:13px;margin-top:12px"><del style="background:#ffe0e3">Remoção</del> · <ins style="background:#ccf4df">Inclusão</ins> · <b style="background:#dbebff">Pontuação</b></div></header>
 <table><thead><tr><th>#</th><th>Original</th><th>Comentários</th><th>Texto revisado</th></tr></thead><tbody>${rows}</tbody></table>
 <footer>Relatório gerado pelo Revisor.</footer></body></html>`;
   }
@@ -457,7 +644,7 @@
 
   function docxCell(value, width, header = false) {
     const fill = header ? '<w:shd w:fill="344F43"/><w:tcMar><w:top w:w="110" w:type="dxa"/><w:start w:w="100" w:type="dxa"/><w:bottom w:w="110" w:type="dxa"/><w:end w:w="100" w:type="dxa"/></w:tcMar>' : '<w:tcMar><w:top w:w="100" w:type="dxa"/><w:start w:w="100" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:end w:w="100" w:type="dxa"/></w:tcMar>';
-    const text = docxParagraph(value, { bold: header, color: header ? "FFFFFF" : "27352C", after: 0 });
+    const text = Array.isArray(value) ? markedWord(value) : docxParagraph(value, { bold: header, color: header ? "FFFFFF" : "27352C", after: 0 });
     return `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${fill}<w:vAlign w:val="top"/></w:tcPr>${text}</w:tc>`;
   }
 
@@ -514,11 +701,12 @@
     const headers = ["#", "Original", "Comentários", "Texto revisado"];
     const headerRow = `<w:tr>${headers.map((value, index) => docxCell(value, widths[index], true)).join("")}</w:tr>`;
     const rows = segments.map((segment, index) => {
-      const values = [String(index + 1).padStart(2, "0"), segment.original || "—", segment.comments || "—", segment.revised.trim() || segment.original || "—"];
+      const [left,right] = compareSegment(segment);
+      const values = [String(index + 1).padStart(2, "0"), left.length ? left : "—", segment.comments || "—", right.length ? right : "—"];
       return `<w:tr>${values.map((value, cellIndex) => docxCell(value, widths[cellIndex])).join("")}</w:tr>`;
     }).join("");
     const date = new Date().toLocaleDateString("pt-BR");
-    const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${docxParagraph("Correções da copy", { bold: true, color: "263D33", size: 36, after: 80 })}${docxParagraph(`Relatório de revisão · ${date} · ${segments.length} ${segments.length === 1 ? "segmento" : "segmentos"}`, { after: 260 })}<w:tbl><w:tblPr><w:tblW w:w="15400" w:type="dxa"/><w:tblLayout w:type="fixed"/>${border}</w:tblPr><w:tblGrid>${widths.map((width) => `<w:gridCol w:w="${width}"/>`).join("")}</w:tblGrid>${headerRow}${rows}</w:tbl><w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720" w:header="360" w:footer="360" w:gutter="0"/></w:sectPr></w:body></w:document>`;
+    const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${docxParagraph("Correções da copy", { bold: true, color: "263D33", size: 36, after: 80 })}${docxParagraph("Vermelho indica remoção, verde indica inclusão e azul indica mudança de pontuação.", {after:80})}${docxParagraph(`Relatório de revisão · ${date} · ${segments.length} ${segments.length === 1 ? "segmento" : "segmentos"}`, { after: 260 })}<w:tbl><w:tblPr><w:tblW w:w="15400" w:type="dxa"/><w:tblLayout w:type="fixed"/>${border}</w:tblPr><w:tblGrid>${widths.map((width) => `<w:gridCol w:w="${width}"/>`).join("")}</w:tblGrid>${headerRow}${rows}</w:tbl><w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720" w:header="360" w:footer="360" w:gutter="0"/></w:sectPr></w:body></w:document>`;
     const contentTypes = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>';
     const relationships = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>';
     return zipFiles([["[Content_Types].xml", contentTypes], ["_rels/.rels", relationships], ["word/document.xml", documentXml]]);
